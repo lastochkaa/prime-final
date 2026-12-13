@@ -1,0 +1,191 @@
+"""Transactional local run history, report snapshots and replay position."""
+
+import json
+import sqlite3
+from contextlib import contextmanager
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+from uuid import uuid4
+
+
+def utc_now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+class StorageError(RuntimeError):
+    """Inconsistent run state or an attempted replay skip."""
+
+
+class Store:
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+
+    @contextmanager
+    def connect(self):
+        connection = sqlite3.connect(self.path, timeout=10)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys = ON")
+        try:
+            yield connection
+        finally:
+            connection.close()
+
+    def initialize(self, replay_start: date) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.connect() as connection:
+            connection.execute("PRAGMA journal_mode = WAL")
+            connection.executescript("""
+                CREATE TABLE IF NOT EXISTS runs (
+                    run_id TEXT PRIMARY KEY,
+                    report_date TEXT NOT NULL,
+                    mode TEXT NOT NULL CHECK (mode IN ('report', 'replay', 'backfill')),
+                    status TEXT NOT NULL CHECK (
+                        status IN ('running', 'succeeded', 'degraded', 'failed')
+                    ),
+                    started_at TEXT NOT NULL,
+                    finished_at TEXT,
+                    error_type TEXT
+                );
+                CREATE TABLE IF NOT EXISTS processed_days (
+                    report_date TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL REFERENCES runs(run_id),
+                    status TEXT NOT NULL CHECK (status IN ('succeeded', 'degraded')),
+                    processed_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS report_snapshots (
+                    report_date TEXT PRIMARY KEY
+                        REFERENCES processed_days(report_date),
+                    payload_json TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS replay_state (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    next_report_date TEXT NOT NULL
+                );
+            """)
+            with connection:
+                connection.execute(
+                    """
+                    INSERT OR IGNORE INTO replay_state (singleton, next_report_date)
+                    VALUES (1, ?)
+                    """,
+                    (replay_start.isoformat(),),
+                )
+
+    def start_run(self, report_date: date, mode: str) -> str:
+        if mode not in {"report", "replay", "backfill"}:
+            raise ValueError("Unsupported run mode")
+        run_id = uuid4().hex
+        with self.connect() as connection, connection:
+            connection.execute(
+                """
+                INSERT INTO runs (run_id, report_date, mode, status, started_at)
+                VALUES (?, ?, ?, 'running', ?)
+                """,
+                (run_id, report_date.isoformat(), mode, utc_now()),
+            )
+        return run_id
+
+    def complete_run(
+        self,
+        run_id: str,
+        payload: dict,
+        *,
+        degraded: bool = False,
+    ) -> None:
+        """Atomically replace a day's snapshot and advance only replay runs."""
+        encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+        status = "degraded" if degraded else "succeeded"
+
+        with self.connect() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            run = connection.execute(
+                "SELECT report_date, mode, status FROM runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if run is None or run["status"] != "running":
+                raise StorageError("Only an existing running run can be completed")
+
+            report_day = date.fromisoformat(run["report_date"])
+            if run["mode"] == "replay":
+                state = connection.execute(
+                    "SELECT next_report_date FROM replay_state WHERE singleton = 1"
+                ).fetchone()
+                if state is None or state["next_report_date"] != report_day.isoformat():
+                    raise StorageError("Replay must process its next unprocessed date")
+
+            connection.execute(
+                """
+                INSERT INTO processed_days (report_date, run_id, status, processed_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT (report_date) DO UPDATE SET
+                    run_id = excluded.run_id,
+                    status = excluded.status,
+                    processed_at = excluded.processed_at
+                """,
+                (report_day.isoformat(), run_id, status, utc_now()),
+            )
+            connection.execute(
+                """
+                INSERT INTO report_snapshots (report_date, payload_json)
+                VALUES (?, ?)
+                ON CONFLICT (report_date) DO UPDATE SET
+                    payload_json = excluded.payload_json
+                """,
+                (report_day.isoformat(), encoded),
+            )
+            if run["mode"] == "replay":
+                connection.execute(
+                    "UPDATE replay_state SET next_report_date = ? WHERE singleton = 1",
+                    ((report_day + timedelta(days=1)).isoformat(),),
+                )
+            connection.execute(
+                "UPDATE runs SET status = ?, finished_at = ? WHERE run_id = ?",
+                (status, utc_now(), run_id),
+            )
+
+    def fail_run(self, run_id: str, error: Exception) -> None:
+        """Record an exception's type only, never its potentially secret message."""
+        with self.connect() as connection, connection:
+            cursor = connection.execute(
+                """
+                UPDATE runs SET status = 'failed', finished_at = ?, error_type = ?
+                WHERE run_id = ? AND status = 'running'
+                """,
+                (utc_now(), type(error).__name__, run_id),
+            )
+            if cursor.rowcount != 1:
+                raise StorageError("Only an existing running run can fail")
+
+    def next_report_date(self) -> date:
+        with self.connect() as connection:
+            row = connection.execute(
+                "SELECT next_report_date FROM replay_state WHERE singleton = 1"
+            ).fetchone()
+        if row is None:
+            raise StorageError("Local storage has not been initialized")
+        return date.fromisoformat(row["next_report_date"])
+
+    def snapshot(self, report_date: date) -> dict | None:
+        with self.connect() as connection:
+            row = connection.execute(
+                "SELECT payload_json FROM report_snapshots WHERE report_date = ?",
+                (report_date.isoformat(),),
+            ).fetchone()
+        return json.loads(row["payload_json"]) if row else None
+
+    def summary(self) -> dict:
+        with self.connect() as connection:
+            counts = {
+                row["status"]: row["count"]
+                for row in connection.execute(
+                    "SELECT status, COUNT(*) AS count FROM runs GROUP BY status"
+                )
+            }
+            processed = connection.execute(
+                "SELECT COUNT(*) FROM processed_days"
+            ).fetchone()[0]
+        return {
+            "next_report_date": self.next_report_date().isoformat(),
+            "processed_days": processed,
+            "runs_by_status": counts,
+        }
