@@ -5,7 +5,9 @@ description = "Локальная система исторического мо
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "psycopg[binary]>=3.2",
     "python-dotenv>=1.0",
+    "sqlalchemy>=2.0",
 ]
 
 [project.scripts]

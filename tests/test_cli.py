@@ -2,8 +2,11 @@ import json
 import os
 import subprocess
 import sys
+from datetime import date
 
 import pytest
+
+from prime.pipeline import generate_report
 
 
 def invoke(project_dir, *arguments):
@@ -61,6 +64,33 @@ def test_invalid_report_date_has_nonzero_exit_code(tmp_path, day):
     assert result.returncode != 0
 
 
-def test_report_is_not_presented_as_implemented(tmp_path):
+def test_uncached_report_requires_credentials_instead_of_fabricating_data(tmp_path):
     result = invoke(tmp_path, "report", "--date", "2026-08-24")
-    assert result.returncode != 0
+    assert result.returncode == 2
+    assert "PRIME_DSN" in result.stderr
+    assert not (tmp_path / "reports" / "generated" / "2026-08-24.md").exists()
+
+
+def test_offline_report_without_cache_fails_without_publishing_zeros(tmp_path):
+    result = invoke(tmp_path, "report", "--date", "2026-08-24", "--offline")
+    assert result.returncode == 1
+    assert "Offline cache is incomplete" in result.stderr
+    assert not (tmp_path / "reports" / "generated" / "2026-08-24.md").exists()
+
+
+def test_offline_cli_exports_a_real_cached_report(settings, fixture_source):
+    generate_report(settings, date(2026, 6, 10), source=fixture_source)
+    result = invoke(
+        settings.project_dir,
+        "report",
+        "--date",
+        "2026-06-10",
+        "--offline",
+        "--output",
+        "reports/generated/custom.md",
+    )
+    assert result.returncode == 0, result.stderr
+    assert "Data mode: offline" in result.stdout
+    assert "| Revenue, RUB | 27000.00 | 189000.00 | 189000.00 |" in result.stdout
+    path = settings.project_dir / "reports" / "generated" / "custom.md"
+    assert path.read_text(encoding="utf-8") == result.stdout

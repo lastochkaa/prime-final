@@ -1,4 +1,4 @@
-"""Local foundation commands; report/replay are not simulated."""
+"""Local configuration, source-backed payment reports and historical periods."""
 
 import argparse
 import json
@@ -10,6 +10,8 @@ from pathlib import Path
 from prime.config import ConfigurationError, load_settings
 from prime.logging_setup import configure_logging
 from prime.periods import report_periods
+from prime.pipeline import CacheMiss, generate_report
+from prime.reports import write_report
 from prime.storage import Store
 
 logger = logging.getLogger(__name__)
@@ -34,6 +36,24 @@ def main(argv: list[str] | None = None) -> int:
     periods = commands.add_parser("periods", help="Show historical UTC report windows")
     periods.add_argument("--date", type=date.fromisoformat, required=True)
     commands.add_parser("status", help="Read local run history and replay position")
+    report = commands.add_parser(
+        "report", help="Build and save a payment report; no Telegram delivery"
+    )
+    report.add_argument("--date", type=date.fromisoformat, required=True)
+    mode = report.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--offline", action="store_true", help="Require a complete local source cache"
+    )
+    mode.add_argument(
+        "--refresh",
+        action="store_true",
+        help="Reload the report context from PostgreSQL",
+    )
+    report.add_argument(
+        "--output",
+        type=Path,
+        help="Markdown path; relative to --project-dir",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -41,7 +61,24 @@ def main(argv: list[str] | None = None) -> int:
         log_path = configure_logging(settings)
         logger.info("Command started command=%s", args.command)
 
-        if args.command == "periods":
+        if args.command == "report":
+            payload = generate_report(
+                settings,
+                args.date,
+                offline=args.offline,
+                refresh=args.refresh,
+            )
+            path = (
+                settings.project_dir / args.output
+                if args.output is not None
+                else settings.project_dir / "reports" / "generated" / f"{args.date}.md"
+            )
+            write_report(path, payload["markdown"])
+            logger.info("Report exported report_date=%s path=%s", args.date, path)
+            sys.stdout.write(payload["markdown"])
+            sys.stderr.write(f"Saved report: {path}\n")
+            return 0
+        elif args.command == "periods":
             result = report_periods(
                 args.date,
                 settings.history_start,
@@ -76,6 +113,12 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigurationError as exc:
         sys.stderr.write(f"Configuration error: {exc}\n")
         return 2
+    except CacheMiss:
+        sys.stderr.write(
+            "Offline cache is incomplete. Load this date without --offline first. "
+            "No zero-filled report was published.\n"
+        )
+        return 1
     except ValueError:
         logger.exception("Invalid date, period, or local data")
         sys.stderr.write("Invalid date, period, or local data. See logs/prime.log.\n")

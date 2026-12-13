@@ -7,6 +7,8 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
+from prime.models import Observation
+
 
 def utc_now() -> str:
     return datetime.now(UTC).isoformat()
@@ -61,6 +63,12 @@ class Store:
                     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
                     next_report_date TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS source_observations (
+                    source TEXT NOT NULL,
+                    day TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    PRIMARY KEY (source, day)
+                );
             """)
             with connection:
                 connection.execute(
@@ -91,6 +99,7 @@ class Store:
         payload: dict,
         *,
         degraded: bool = False,
+        observations: list[Observation] | None = None,
     ) -> None:
         """Atomically replace a day's snapshot and advance only replay runs."""
         encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False)
@@ -113,6 +122,20 @@ class Store:
                 if state is None or state["next_report_date"] != report_day.isoformat():
                     raise StorageError("Replay must process its next unprocessed date")
 
+            for item in observations or []:
+                connection.execute(
+                    """
+                    INSERT INTO source_observations (source, day, payload_json)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT (source, day) DO UPDATE SET
+                        payload_json = excluded.payload_json
+                    """,
+                    (
+                        item.source,
+                        item.day.isoformat(),
+                        json.dumps(item.to_dict(), ensure_ascii=False, allow_nan=False),
+                    ),
+                )
             connection.execute(
                 """
                 INSERT INTO processed_days (report_date, run_id, status, processed_at)
@@ -172,6 +195,18 @@ class Store:
                 (report_date.isoformat(),),
             ).fetchone()
         return json.loads(row["payload_json"]) if row else None
+
+    def observations(self, start: date, end: date) -> dict:
+        with self.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT payload_json FROM source_observations
+                WHERE day >= ? AND day < ?
+                """,
+                (start.isoformat(), end.isoformat()),
+            ).fetchall()
+        items = [Observation.from_dict(json.loads(row["payload_json"])) for row in rows]
+        return {(item.source, item.day): item for item in items}
 
     def summary(self) -> dict:
         with self.connect() as connection:

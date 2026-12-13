@@ -18,6 +18,10 @@ SETTING_NAMES = (
     "PRIME_DATA_DIR",
     "PRIME_LOG_DIR",
     "PRIME_DB_PATH",
+    "PRIME_VOLUME_MIN_RATIO",
+    "PRIME_VOLUME_MIN_SAMPLES",
+    "PRIME_EXPECTED_LAST_HOUR",
+    "PRIME_COVERAGE_MIN_EVENTS",
     "TELEGRAM_BOT_TOKEN",
     "TELEGRAM_CHAT_ID",
 )
@@ -66,6 +70,10 @@ def test_environment_overrides_dotenv_and_paths_are_project_relative(
         "PRIME_REPLAY_START=2026-09-01",
         "PRIME_HISTORY_START=2026-09-01",
         "PRIME_DSN=mysql://user:secret@example/db",
+        "PRIME_VOLUME_MIN_RATIO=nan",
+        "PRIME_VOLUME_MIN_SAMPLES=0",
+        "PRIME_EXPECTED_LAST_HOUR=24",
+        "PRIME_COVERAGE_MIN_EVENTS=zero",
     ],
 )
 def test_invalid_settings_fail_without_echoing_values(tmp_path, line):

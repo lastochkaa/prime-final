@@ -27,6 +27,10 @@ class Settings:
     replay_start: date
     schema: str = "prime"
     timezone: str = "UTC"
+    volume_min_ratio: float = 0.5
+    volume_min_samples: int = 3
+    expected_last_hour: int = 18
+    coverage_min_events: int = 50
     postgres_dsn: str = field(default="", repr=False)
     telegram_token: str = field(default="", repr=False)
     telegram_chat_id: str = field(default="", repr=False)
@@ -55,6 +59,10 @@ class Settings:
             "history_start": self.history_start.isoformat(),
             "history_end": self.history_end.isoformat(),
             "replay_start": self.replay_start.isoformat(),
+            "volume_min_ratio": self.volume_min_ratio,
+            "volume_min_samples": self.volume_min_samples,
+            "expected_last_hour": self.expected_last_hour,
+            "coverage_min_events": self.coverage_min_events,
             "postgres_configured": bool(self.postgres_dsn),
             "telegram_configured": bool(self.telegram_token and self.telegram_chat_id),
         }
@@ -79,6 +87,15 @@ def load_settings(project_dir: Path | None = None) -> Settings:
             raise ConfigurationError(
                 f"{name} must be a date in YYYY-MM-DD format"
             ) from None
+
+    def number(name: str, default, cast, minimum, maximum):
+        try:
+            result = cast(value(name, str(default)))
+        except ValueError:
+            raise ConfigurationError(f"{name} must be a valid number") from None
+        if not minimum <= result <= maximum:
+            raise ConfigurationError(f"{name} is outside its supported range")
+        return result
 
     history_start = day("PRIME_HISTORY_START", HISTORY_START)
     history_end = day("PRIME_HISTORY_END", HISTORY_END)
@@ -111,6 +128,10 @@ def load_settings(project_dir: Path | None = None) -> Settings:
         history_end=history_end,
         replay_start=replay_start,
         schema=schema,
+        volume_min_ratio=number("PRIME_VOLUME_MIN_RATIO", 0.5, float, 0.01, 1),
+        volume_min_samples=number("PRIME_VOLUME_MIN_SAMPLES", 3, int, 2, 4),
+        expected_last_hour=number("PRIME_EXPECTED_LAST_HOUR", 18, int, 0, 23),
+        coverage_min_events=number("PRIME_COVERAGE_MIN_EVENTS", 50, int, 1, 1000000),
         postgres_dsn=dsn,
         telegram_token=value("TELEGRAM_BOT_TOKEN"),
         telegram_chat_id=value("TELEGRAM_CHAT_ID"),
