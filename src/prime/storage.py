@@ -7,7 +7,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
-from prime.models import Observation
+from prime.models import Observation, SubscriptionDay
 
 
 def utc_now() -> str:
@@ -69,6 +69,10 @@ class Store:
                     payload_json TEXT NOT NULL,
                     PRIMARY KEY (source, day)
                 );
+                CREATE TABLE IF NOT EXISTS subscription_days (
+                    day TEXT PRIMARY KEY,
+                    payload_json TEXT NOT NULL
+                );
             """)
             with connection:
                 connection.execute(
@@ -100,6 +104,7 @@ class Store:
         *,
         degraded: bool = False,
         observations: list[Observation] | None = None,
+        subscriptions: list[SubscriptionDay] | None = None,
     ) -> None:
         """Atomically replace a day's snapshot and advance only replay runs."""
         encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False)
@@ -132,6 +137,18 @@ class Store:
                     """,
                     (
                         item.source,
+                        item.day.isoformat(),
+                        json.dumps(item.to_dict(), ensure_ascii=False, allow_nan=False),
+                    ),
+                )
+            for item in subscriptions or []:
+                connection.execute(
+                    """
+                    INSERT INTO subscription_days (day, payload_json) VALUES (?, ?)
+                    ON CONFLICT (day) DO UPDATE SET
+                        payload_json = excluded.payload_json
+                    """,
+                    (
                         item.day.isoformat(),
                         json.dumps(item.to_dict(), ensure_ascii=False, allow_nan=False),
                     ),
@@ -207,6 +224,17 @@ class Store:
             ).fetchall()
         items = [Observation.from_dict(json.loads(row["payload_json"])) for row in rows]
         return {(item.source, item.day): item for item in items}
+
+    def subscriptions(self, start: date, end: date) -> dict[date, SubscriptionDay]:
+        with self.connect() as connection:
+            rows = connection.execute(
+                "SELECT payload_json FROM subscription_days WHERE day >= ? AND day < ?",
+                (start.isoformat(), end.isoformat()),
+            ).fetchall()
+        items = [
+            SubscriptionDay.from_dict(json.loads(row["payload_json"])) for row in rows
+        ]
+        return {item.day: item for item in items}
 
     def summary(self) -> dict:
         with self.connect() as connection:

@@ -1,4 +1,4 @@
-"""Bounded server-side aggregates; four small result sets, not full tables."""
+"""Bounded aggregates and historical subscription stocks, never full tables."""
 
 import logging
 import time
@@ -24,8 +24,12 @@ from sqlalchemy import (
 from sqlalchemy.exc import OperationalError
 
 from prime.config import ConfigurationError, Settings
-from prime.models import PAYMENT_FIELDS, SOURCES, Observation
+from prime.models import PAYMENT_FIELDS, SOURCES, Observation, SubscriptionDay
 from prime.periods import DateWindow
+from prime.sources.subscriptions import (
+    reconstruct_subscription_days,
+    subscription_statements,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -165,12 +169,18 @@ class PostgresSource:
         self.settings = settings
 
     def fetch(self, window: DateWindow) -> list[Observation]:
+        return self._with_retries(window, self._fetch_once)
+
+    def fetch_subscriptions(self, window: DateWindow) -> list[SubscriptionDay]:
+        return self._with_retries(window, self._fetch_subscriptions_once)
+
+    def _with_retries(self, window, fetch_once):
         if not self.settings.postgres_dsn:
             raise ConfigurationError("PRIME_DSN is required for uncached source dates")
 
         for attempt in range(1, 4):
             try:
-                return self._fetch_once(window)
+                return fetch_once(window)
             except OperationalError as exc:
                 if attempt == 3 or not is_transient_connection_error(exc):
                     raise
@@ -227,3 +237,39 @@ class PostgresSource:
         finally:
             engine.dispose()
         return observations
+
+    def _fetch_subscriptions_once(self, window: DateWindow) -> list[SubscriptionDay]:
+        engine = create_engine(
+            self.settings.postgres_dsn,
+            connect_args={"connect_timeout": 10},
+            hide_parameters=True,
+        )
+        retrieved_at = datetime.now(UTC)
+        opening, events = subscription_statements(self.settings.schema)
+        parameters = {"start": window.start, "end": window.end}
+        try:
+            with engine.connect() as connection:
+                connection = connection.execution_options(
+                    isolation_level="REPEATABLE READ"
+                )
+                with connection.begin():
+                    connection.execute(text("SET TRANSACTION READ ONLY"))
+                    opening_rows = (
+                        connection.execute(opening, parameters).mappings().all()
+                    )
+                    event_rows = connection.execute(events, parameters).mappings().all()
+            days = reconstruct_subscription_days(
+                opening_rows, event_rows, window, retrieved_at
+            )
+            logger.info(
+                "Subscriptions loaded start=%s end_exclusive=%s days=%s "
+                "new=%s cancelled=%s",
+                window.start.date(),
+                window.end.date(),
+                len(days),
+                sum(item.total("new_subscriptions") for item in days),
+                sum(item.total("cancelled_subscriptions") for item in days),
+            )
+            return days
+        finally:
+            engine.dispose()

@@ -310,6 +310,7 @@ def test_cache_and_snapshot_rollback_together_on_midtransaction_failure(
         generate_report(settings, REPORT_DAY, source=fixture_source)
     assert store.snapshot(REPORT_DAY) is None
     assert store.observations(REPORT_DAY - timedelta(days=42), REPORT_DAY) == {}
+    assert store.subscriptions(REPORT_DAY - timedelta(days=42), REPORT_DAY) == {}
     assert store.summary()["processed_days"] == 0
 
 

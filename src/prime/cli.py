@@ -1,4 +1,4 @@
-"""Local configuration, source-backed payment reports and historical periods."""
+"""Local configuration, source-backed historical reports and period inspection."""
 
 import argparse
 import json
@@ -11,7 +11,7 @@ from prime.config import ConfigurationError, load_settings
 from prime.logging_setup import configure_logging
 from prime.periods import report_periods
 from prime.pipeline import CacheMiss, generate_report
-from prime.reports import write_report
+from prime.reports import export_report
 from prime.storage import Store
 
 logger = logging.getLogger(__name__)
@@ -37,7 +37,7 @@ def main(argv: list[str] | None = None) -> int:
     periods.add_argument("--date", type=date.fromisoformat, required=True)
     commands.add_parser("status", help="Read local run history and replay position")
     report = commands.add_parser(
-        "report", help="Build and save a payment report; no Telegram delivery"
+        "report", help="Build a historical metrics report; no Telegram delivery"
     )
     report.add_argument("--date", type=date.fromisoformat, required=True)
     mode = report.add_mutually_exclusive_group()
@@ -73,9 +73,9 @@ def main(argv: list[str] | None = None) -> int:
                 if args.output is not None
                 else settings.project_dir / "reports" / "generated" / f"{args.date}.md"
             )
-            write_report(path, payload["markdown"])
+            markdown = export_report(payload, path)
             logger.info("Report exported report_date=%s path=%s", args.date, path)
-            sys.stdout.write(payload["markdown"])
+            sys.stdout.write(markdown)
             sys.stderr.write(f"Saved report: {path}\n")
             return 0
         elif args.command == "periods":

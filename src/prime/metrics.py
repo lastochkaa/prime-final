@@ -1,4 +1,4 @@
-"""Payment metrics use integer kopecks and weighted period denominators."""
+"""Exact payment metrics and historical closing stocks of subscriptions."""
 
 from datetime import timedelta
 from decimal import ROUND_HALF_UP, Decimal
@@ -16,7 +16,11 @@ def payment_metrics(
     days = [
         window.start.date() + timedelta(days=offset) for offset in range(window.days)
     ]
-    blocked = {item.day for item in checks if item.blocks_metrics}
+    blocked = {
+        item.day
+        for item in checks
+        if item.blocks_metrics and item.metric_scope in ("payments", "all")
+    }
     payments: list[Observation] = [
         item
         for day in days
@@ -66,4 +70,69 @@ def payment_metrics(
         "cached_days": len(payments),
         "usable_days": len(usable),
         "metrics": values,
+    }
+
+
+def subscription_metrics(window, subscriptions, checks) -> dict:
+    days = [
+        window.start.date() + timedelta(days=offset) for offset in range(window.days)
+    ]
+    blocked = {
+        item.day
+        for item in checks
+        if item.blocks_metrics and item.metric_scope in ("subscriptions", "all")
+    }
+    cached = [subscriptions[day] for day in days if day in subscriptions]
+    usable = [item for item in cached if item.day.isoformat() not in blocked]
+    reliable = len(usable) == window.days
+    values = {
+        "active_subscriptions": None,
+        "new_subscriptions": None,
+        "cancelled_subscriptions": None,
+    }
+    channels = []
+    if reliable:
+        values = {
+            "active_subscriptions": usable[-1].total("active_end"),
+            "new_subscriptions": sum(
+                item.total("new_subscriptions") for item in usable
+            ),
+            "cancelled_subscriptions": sum(
+                item.total("cancelled_subscriptions") for item in usable
+            ),
+        }
+        names = sorted({entry.channel for item in usable for entry in item.channels})
+        first = {item.channel: item for item in usable[0].channels}
+        last = {item.channel: item for item in usable[-1].channels}
+        for name in names:
+            entries = [
+                entry
+                for item in usable
+                for entry in item.channels
+                if entry.channel == name
+            ]
+            channels.append(
+                {
+                    "channel": name,
+                    "active_start": first[name].active_start if name in first else 0,
+                    "active_subscriptions": last[name].active_end
+                    if name in last
+                    else 0,
+                    "new_subscriptions": sum(
+                        item.new_subscriptions for item in entries
+                    ),
+                    "cancelled_subscriptions": sum(
+                        item.cancelled_subscriptions for item in entries
+                    ),
+                }
+            )
+        for field in values:
+            if sum(item[field] for item in channels) != values[field]:
+                raise ValueError("Subscription channel totals do not reconcile")
+    return {
+        "reliable": reliable,
+        "cached_days": len(cached),
+        "usable_days": len(usable),
+        "metrics": values,
+        "channels": channels,
     }

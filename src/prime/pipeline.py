@@ -1,13 +1,15 @@
-"""Payment-report pipeline with bounded fetching and explicit offline coverage."""
+"""Historical metrics, quality and factor analysis with explicit offline coverage."""
 
 import logging
 from datetime import UTC, date, datetime, time, timedelta
 
 from prime.config import Settings
-from prime.metrics import payment_metrics
-from prime.models import SOURCES, Observation
+from prime.factors import revenue_factors
+from prime.fx import attach_fx
+from prime.metrics import payment_metrics, subscription_metrics
+from prime.models import SOURCES, Observation, SubscriptionDay
 from prime.periods import DateWindow, report_periods
-from prime.quality import check_day
+from prime.quality import check_day, check_subscription_day
 from prime.reports import render_report
 from prime.sources.postgres import PostgresSource
 from prime.storage import Store
@@ -30,12 +32,13 @@ def missing_ranges(
     start: date,
     end: date,
     cached: dict,
+    sources=SOURCES,
 ) -> list[DateWindow]:
     """Coalesce missing calendar days to avoid per-row/per-day network requests."""
     missing = []
     day = start
     while day < end:
-        if any((source, day) not in cached for source in SOURCES):
+        if any((source, day) not in cached for source in sources):
             missing.append(day)
         day += timedelta(days=1)
     ranges = []
@@ -54,6 +57,7 @@ def generate_report(
     offline: bool = False,
     refresh: bool = False,
     source=None,
+    fx_fetcher=None,
 ) -> dict:
     if offline and refresh:
         raise ValueError("Offline and refresh cannot be combined")
@@ -72,18 +76,30 @@ def generate_report(
     )
     try:
         observations = store.observations(context_start, report_date)
+        subscriptions = store.subscriptions(context_start, report_date)
         ranges = (
             [date_window(context_start, report_date)]
             if refresh
             else missing_ranges(context_start, report_date, observations)
         )
-        if offline and ranges:
+        subscription_ranges = (
+            [date_window(context_start, report_date)]
+            if refresh
+            else missing_ranges(
+                context_start,
+                report_date,
+                {("subscriptions", day): item for day, item in subscriptions.items()},
+                sources=("subscriptions",),
+            )
+        )
+        if offline and (ranges or subscription_ranges):
             raise CacheMiss(
                 "Offline cache does not cover all required sources and history"
             )
 
         fetched: list[Observation] = []
-        if ranges:
+        fetched_subscriptions: list[SubscriptionDay] = []
+        if ranges or subscription_ranges:
             reader = source if source is not None else PostgresSource(settings)
             for window in ranges:
                 batch = reader.fetch(window)
@@ -100,20 +116,57 @@ def generate_report(
                     raise ValueError("Source adapter returned incomplete coverage")
                 fetched.extend(batch)
             observations.update(((item.source, item.day), item) for item in fetched)
+            for window in subscription_ranges:
+                batch = reader.fetch_subscriptions(window)
+                expected = {
+                    window.start.date() + timedelta(days=offset)
+                    for offset in range(window.days)
+                }
+                if (
+                    len(batch) != window.days
+                    or {item.day for item in batch} != expected
+                ):
+                    raise ValueError("Incomplete subscription source coverage")
+                fetched_subscriptions.extend(batch)
+            subscriptions.update((item.day, item) for item in fetched_subscriptions)
 
         checks = []
         first_checked = max(settings.history_start, periods.previous_week.start.date())
         day = first_checked
         while day < report_date:
             checks.extend(check_day(day, observations, settings))
+            checks.extend(check_subscription_day(day, subscriptions, observations))
             day += timedelta(days=1)
         metrics = {
             name: payment_metrics(getattr(periods, name), observations, checks)
             for name in ("day", "week", "previous_week")
         }
+        for name, result in metrics.items():
+            subscription_result = subscription_metrics(
+                getattr(periods, name), subscriptions, checks
+            )
+            result["metrics"].update(subscription_result["metrics"])
+            result["subscription_quality"] = {
+                key: subscription_result[key]
+                for key in ("reliable", "cached_days", "usable_days")
+            }
+            result["subscription_channels"] = subscription_result["channels"]
         degraded = any(item.status != "ok" for item in checks) or any(
-            not item["reliable"] for item in metrics.values()
+            not item["reliable"] or not item["subscription_quality"]["reliable"]
+            for item in metrics.values()
         )
+        fx = attach_fx(
+            metrics,
+            observations,
+            currency=settings.fx_currency,
+            db_path=settings.db_path,
+            offline=offline,
+            refresh=refresh,
+            fetcher=fx_fetcher,
+        )
+
+        if fx["status"] in {"partial", "unavailable"}:
+            degraded = True
         evidence = []
         day = periods.previous_week.start.date()
         while day < report_date:
@@ -125,31 +178,43 @@ def generate_report(
             day += timedelta(days=1)
 
         payload = {
+            "schema_version": 3,
             "report_date": report_date.isoformat(),
             "timezone": "UTC",
             "status": "degraded" if degraded else "succeeded",
-            "data_mode": "offline" if offline else ("postgres" if fetched else "cache"),
+            "data_mode": "offline"
+            if offline
+            else ("postgres" if fetched or fetched_subscriptions else "cache"),
             "context_start": context_start.isoformat(),
             "periods": metrics,
+            "fx": fx,
             "daily_evidence": evidence,
             "quality": [item.to_dict() for item in checks],
+            "factors": revenue_factors(metrics["previous_week"], metrics["week"]),
             "source_retrieved_at": sorted(
                 {
                     item.retrieved_at.astimezone(UTC).isoformat()
-                    for item in observations.values()
+                    for item in [*observations.values(), *subscriptions.values()]
                 }
             ),
         }
         # Render before committing, so a rendering exception cannot mark success.
         payload["markdown"] = render_report(payload)
-        store.complete_run(run_id, payload, degraded=degraded, observations=fetched)
+        store.complete_run(
+            run_id,
+            payload,
+            degraded=degraded,
+            observations=fetched,
+            subscriptions=fetched_subscriptions,
+        )
         logger.info(
             "Report completed run_id=%s report_date=%s status=%s "
-            "fetched_observations=%s findings=%s",
+            "fetched_observations=%s subscription_days=%s findings=%s",
             run_id,
             report_date,
             payload["status"],
             len(fetched),
+            len(fetched_subscriptions),
             sum(item.status != "ok" for item in checks),
         )
         return payload

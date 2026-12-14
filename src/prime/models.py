@@ -1,6 +1,6 @@
 """Source observations preserve evidence of missing days separately from metrics."""
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime
 from typing import Self
 
@@ -80,4 +80,51 @@ class Observation:
             else None,
             retrieved_at=datetime.fromisoformat(payload["retrieved_at"]),
             fields=payload["fields"],
+        )
+
+
+@dataclass(frozen=True)
+class SubscriptionChannelDay:
+    """Counts of subscriptions, not members or unique customers."""
+
+    channel: str
+    active_start: int
+    active_end: int
+    new_subscriptions: int
+    cancelled_subscriptions: int
+    invalid_intervals: int = 0
+    missing_owners: int = 0
+
+
+@dataclass(frozen=True)
+class SubscriptionDay:
+    day: date
+    channels: tuple[SubscriptionChannelDay, ...]
+    retrieved_at: datetime
+
+    def __post_init__(self):
+        if self.retrieved_at.tzinfo is None or self.retrieved_at.utcoffset() is None:
+            raise ValueError("Subscription retrieval time must be timezone-aware")
+        names = [item.channel for item in self.channels]
+        if len(set(names)) != len(names):
+            raise ValueError("Duplicate subscription channel")
+
+    def total(self, field_name: str) -> int:
+        return sum(getattr(item, field_name) for item in self.channels)
+
+    def to_dict(self) -> dict:
+        return {
+            "day": self.day.isoformat(),
+            "channels": [asdict(item) for item in self.channels],
+            "retrieved_at": self.retrieved_at.astimezone(UTC).isoformat(),
+        }
+
+    @classmethod
+    def from_dict(cls, payload: dict) -> Self:
+        return cls(
+            day=date.fromisoformat(payload["day"]),
+            channels=tuple(
+                SubscriptionChannelDay(**item) for item in payload["channels"]
+            ),
+            retrieved_at=datetime.fromisoformat(payload["retrieved_at"]),
         )

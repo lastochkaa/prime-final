@@ -27,6 +27,7 @@ class Settings:
     replay_start: date
     schema: str = "prime"
     timezone: str = "UTC"
+    fx_currency: str = "CNY"
     volume_min_ratio: float = 0.5
     volume_min_samples: int = 3
     expected_last_hour: int = 18
@@ -56,6 +57,7 @@ class Settings:
             "db_path": str(self.db_path),
             "timezone": self.timezone,
             "schema": self.schema,
+            "fx_currency": self.fx_currency,
             "history_start": self.history_start.isoformat(),
             "history_end": self.history_end.isoformat(),
             "replay_start": self.replay_start.isoformat(),
@@ -107,7 +109,12 @@ def load_settings(project_dir: Path | None = None) -> Settings:
     schema = value("PRIME_SCHEMA", "prime")
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", schema):
         raise ConfigurationError("PRIME_SCHEMA must be a simple SQL identifier")
+    fx_currency = value("PRIME_FX_CURRENCY", "CNY").upper()
 
+    if not re.fullmatch(r"[A-Z]{3}", fx_currency):
+        raise ConfigurationError(
+            "PRIME_FX_CURRENCY must be a three-letter currency code"
+        )
     dsn = value("PRIME_DSN")
     if dsn and not dsn.startswith("postgresql+psycopg://"):
         raise ConfigurationError("PRIME_DSN must use postgresql+psycopg://")
@@ -128,6 +135,7 @@ def load_settings(project_dir: Path | None = None) -> Settings:
         history_end=history_end,
         replay_start=replay_start,
         schema=schema,
+        fx_currency=fx_currency,
         volume_min_ratio=number("PRIME_VOLUME_MIN_RATIO", 0.5, float, 0.01, 1),
         volume_min_samples=number("PRIME_VOLUME_MIN_SAMPLES", 3, int, 2, 4),
         expected_last_hour=number("PRIME_EXPECTED_LAST_HOUR", 18, int, 0, 23),
