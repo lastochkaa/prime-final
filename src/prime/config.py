@@ -32,6 +32,9 @@ class Settings:
     volume_min_samples: int = 3
     expected_last_hour: int = 18
     coverage_min_events: int = 50
+    alert_cancel_increase: int = 150
+    alert_failure_increase_bps: int = 200
+    alert_revenue_drop_percent: int = 10
     postgres_dsn: str = field(default="", repr=False)
     telegram_token: str = field(default="", repr=False)
     telegram_chat_id: str = field(default="", repr=False)
@@ -65,6 +68,9 @@ class Settings:
             "volume_min_samples": self.volume_min_samples,
             "expected_last_hour": self.expected_last_hour,
             "coverage_min_events": self.coverage_min_events,
+            "alert_cancel_increase": self.alert_cancel_increase,
+            "alert_failure_increase_bps": self.alert_failure_increase_bps,
+            "alert_revenue_drop_percent": self.alert_revenue_drop_percent,
             "postgres_configured": bool(self.postgres_dsn),
             "telegram_configured": bool(self.telegram_token and self.telegram_chat_id),
         }
@@ -140,6 +146,15 @@ def load_settings(project_dir: Path | None = None) -> Settings:
         volume_min_samples=number("PRIME_VOLUME_MIN_SAMPLES", 3, int, 2, 4),
         expected_last_hour=number("PRIME_EXPECTED_LAST_HOUR", 18, int, 0, 23),
         coverage_min_events=number("PRIME_COVERAGE_MIN_EVENTS", 50, int, 1, 1000000),
+        alert_cancel_increase=number(
+            "PRIME_ALERT_CANCEL_INCREASE", 150, int, 1, 1000000
+        ),
+        alert_failure_increase_bps=number(
+            "PRIME_ALERT_FAILURE_INCREASE_BPS", 200, int, 1, 10000
+        ),
+        alert_revenue_drop_percent=number(
+            "PRIME_ALERT_REVENUE_DROP_PERCENT", 10, int, 1, 100
+        ),
         postgres_dsn=dsn,
         telegram_token=value("TELEGRAM_BOT_TOKEN"),
         telegram_chat_id=value("TELEGRAM_CHAT_ID"),

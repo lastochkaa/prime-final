@@ -8,6 +8,7 @@ from datetime import date, timedelta
 from pathlib import Path
 
 from prime.config import ConfigurationError, load_settings
+from prime.history import audit_alerts, prepare_history
 from prime.logging_setup import configure_logging
 from prime.periods import report_periods
 from prime.pipeline import CacheMiss, generate_report
@@ -54,6 +55,31 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         help="Markdown path; relative to --project-dir",
     )
+    prepare = commands.add_parser(
+        "prepare",
+        help="Cache historical source aggregates; no FX or report delivery",
+    )
+    prepare.add_argument(
+        "--start",
+        type=date.fromisoformat,
+        required=True,
+        help="First event date, inclusive",
+    )
+    prepare.add_argument(
+        "--end",
+        type=date.fromisoformat,
+        required=True,
+        help="Last event date, inclusive",
+    )
+    prepare.add_argument(
+        "--chunk-days",
+        type=int,
+        default=28,
+        help="Maximum calendar days per preparation interval",
+    )
+    audit = commands.add_parser("audit-alerts", help="Evaluate rules on cached history")
+    audit.add_argument("--start", type=date.fromisoformat, required=True)
+    audit.add_argument("--end", type=date.fromisoformat, required=True)
     args = parser.parse_args(argv)
 
     try:
@@ -96,6 +122,15 @@ def main(argv: list[str] | None = None) -> int:
                 "storage": store.summary(),
             }
             logger.info("Local configuration and storage checked")
+        elif args.command == "prepare":
+            result = prepare_history(
+                settings,
+                args.start,
+                args.end,
+                chunk_days=args.chunk_days,
+            )
+        elif args.command == "audit-alerts":
+            result = audit_alerts(settings, args.start, args.end)
         else:
             store = Store(settings.db_path)
             if not settings.db_path.exists():
@@ -113,10 +148,10 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigurationError as exc:
         sys.stderr.write(f"Configuration error: {exc}\n")
         return 2
-    except CacheMiss:
+    except CacheMiss as exc:
         sys.stderr.write(
-            "Offline cache is incomplete. Load this date without --offline first. "
-            "No zero-filled report was published.\n"
+            "Offline cache is incomplete. "
+            f"{exc}. Load the required history with prime prepare or prime report.\n"
         )
         return 1
     except ValueError:

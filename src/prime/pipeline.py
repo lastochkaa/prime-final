@@ -3,6 +3,12 @@
 import logging
 from datetime import UTC, date, datetime, time, timedelta
 
+from prime.anomalies import (
+    INCIDENT_LOOKBACK,
+    daily_inputs,
+    evaluate_day,
+    incident_transitions,
+)
 from prime.config import Settings
 from prime.factors import revenue_factors
 from prime.fx import attach_fx
@@ -177,8 +183,19 @@ def generate_report(
             evidence.append(row)
             day += timedelta(days=1)
 
+        inputs = daily_inputs(
+            context_start, report_date, observations, subscriptions, settings
+        )
+        event_day = report_date - timedelta(days=1)
+        assessments = {
+            day: evaluate_day(day, inputs, settings)
+            for day in inputs
+            if day >= event_day - timedelta(days=INCIDENT_LOOKBACK)
+        }
+        alerts = incident_transitions(event_day, assessments)
+
         payload = {
-            "schema_version": 3,
+            "schema_version": 4,
             "report_date": report_date.isoformat(),
             "timezone": "UTC",
             "status": "degraded" if degraded else "succeeded",
@@ -190,6 +207,7 @@ def generate_report(
             "fx": fx,
             "daily_evidence": evidence,
             "quality": [item.to_dict() for item in checks],
+            "alerts": alerts,
             "factors": revenue_factors(metrics["previous_week"], metrics["week"]),
             "source_retrieved_at": sorted(
                 {
@@ -207,6 +225,15 @@ def generate_report(
             observations=fetched,
             subscriptions=fetched_subscriptions,
         )
+        for rule, alert in alerts.items():
+            if alert["state"] in {"opened", "ongoing", "resolved"}:
+                logger.info(
+                    "Alert report_date=%s event_day=%s rule=%s state=%s",
+                    report_date,
+                    event_day,
+                    rule,
+                    alert["state"],
+                )
         logger.info(
             "Report completed run_id=%s report_date=%s status=%s "
             "fetched_observations=%s subscription_days=%s findings=%s",

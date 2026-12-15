@@ -7,7 +7,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
-from prime.models import Observation, SubscriptionDay
+from prime.models import SOURCES, Observation, SubscriptionDay
 
 
 def utc_now() -> str:
@@ -252,3 +252,73 @@ class Store:
             "processed_days": processed,
             "runs_by_status": counts,
         }
+
+    def cache_sources(
+        self,
+        observations: list[Observation],
+        subscriptions: list[SubscriptionDay],
+    ) -> None:
+        """Save complete source days without marking any report as processed."""
+        if not observations and not subscriptions:
+            return
+
+        keys = [(item.source, item.day) for item in observations]
+        days = {item.day for item in observations}
+
+        expected = {(source, day) for source in SOURCES for day in days}
+
+        subscription_dates = [item.day for item in subscriptions]
+
+        if (
+            len(keys) != len(set(keys))
+            or set(keys) != expected
+            or len(subscription_dates) != len(set(subscription_dates))
+            or set(subscription_dates) != days
+        ):
+            raise StorageError("Source cache batch must contain complete days")
+
+        with self.connect() as connection, connection:
+            connection.executemany(
+                """
+                INSERT INTO source_observations (
+                    source,
+                    day,
+                    payload_json
+                )
+                VALUES (?, ?, ?)
+                ON CONFLICT (source, day)
+                DO UPDATE SET payload_json = excluded.payload_json
+                """,
+                [
+                    (
+                        item.source,
+                        item.day.isoformat(),
+                        json.dumps(
+                            item.to_dict(),
+                            ensure_ascii=False,
+                            allow_nan=False,
+                        ),
+                    )
+                    for item in observations
+                ],
+            )
+
+            connection.executemany(
+                """
+                INSERT INTO subscription_days (day, payload_json)
+                VALUES (?, ?)
+                ON CONFLICT (day)
+                DO UPDATE SET payload_json = excluded.payload_json
+                """,
+                [
+                    (
+                        item.day.isoformat(),
+                        json.dumps(
+                            item.to_dict(),
+                            ensure_ascii=False,
+                            allow_nan=False,
+                        ),
+                    )
+                    for item in subscriptions
+                ],
+            )

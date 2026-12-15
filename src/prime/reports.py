@@ -38,8 +38,7 @@ def render_report(payload: dict, chart_name: str | None = None) -> str:
         "- Timezone: UTC",
         f"- Data mode: {payload['data_mode']}",
         f"- Processing status: {payload['status']}",
-        "- Scope: payments, historical subscriptions and revenue factors. "
-        "Business anomaly alerts are not implemented yet.",
+        "- Scope: payments, historical subscriptions, revenue factors and monitoring.",
         "",
         "## Periods",
         "",
@@ -177,6 +176,7 @@ def render_report(payload: dict, chart_name: str | None = None) -> str:
             )
         ]
         lines.append(f"| {row['day']} | " + " | ".join(values) + " |")
+    lines.extend(render_alerts(payload))
     lines.extend(render_fx(payload))
     lines.extend(["", "## Quality findings", ""])
     findings = [item for item in payload["quality"] if item["status"] != "ok"]
@@ -240,6 +240,68 @@ def write_report(path: Path, markdown: str) -> None:
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+
+
+def render_alerts(payload: dict) -> list[str]:
+    alerts = payload.get("alerts")
+    if not alerts:
+        return []
+
+    labels = {
+        "mass_cancellations": (
+            "Unusually many cancellations",
+            "Check the leading channel.",
+        ),
+        "payment_failure": ("High failed-payment share", "Check payment processors."),
+        "revenue_drop": (
+            "Unusually low revenue",
+            "Check payment counts and average payment.",
+        ),
+        "payment_quality": ("Payment data quality", "Check source exports."),
+        "subscription_quality": (
+            "Subscription data quality",
+            "Check lifecycle events.",
+        ),
+    }
+
+    def format_value(rule, value):
+        if rule == "payment_failure":
+            return f"{Decimal(str(value)) / 100:.2f}%"
+        if rule == "revenue_drop":
+            return f"{Decimal(str(value)) / 100:.2f} RUB"
+        return str(value)
+
+    lines = ["", "## Monitoring: event day", ""]
+    for rule, finding in alerts.items():
+        label, action = labels[rule]
+        state = finding["state"]
+        if state == "normal":
+            continue
+        line = f"- **{label}** — `{state}`."
+        if state in {"opened", "ongoing", "resolved"}:
+            if "value" in finding:
+                value = format_value(rule, finding["value"])
+                baseline = format_value(rule, finding["baseline"])
+                threshold = format_value(rule, finding["threshold"])
+                line += (
+                    f" Observed: {value}; baseline: {baseline}; threshold: {threshold}."
+                )
+            if state != "resolved":
+                if "leading_channel" in finding:
+                    channel = finding["leading_channel"].replace("\n", " ")
+                    line += (
+                        f" Leading channel: `{channel}` "
+                        f"({finding['channel_cancellations']} cancellations)."
+                    )
+                if finding.get("findings"):
+                    line += f" Checks: {', '.join(finding['findings'])}."
+                line += f" {action}"
+        elif state == "insufficient_history":
+            line += f" Usable historical samples: {finding['samples']}/3 minimum."
+        lines.append(line)
+    if len(lines) == 3:
+        lines.append("No incidents on this event day.")
+    return lines
 
 
 def render_fx(payload: dict) -> list[str]:
