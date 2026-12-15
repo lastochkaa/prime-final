@@ -176,3 +176,108 @@ def quality_rows(data: DashboardData, start: date, end: date) -> list[dict]:
         for finding in payload.get("quality", [])
         if finding["status"] != "ok"
     ]
+
+
+QUALITY_LABELS = {
+    "payments_present": "нет событий платежей; нулевая выручка не подтверждена",
+    "related_sources_present": "нет транзакций или сессий",
+    "payment_amounts_valid": "есть пустые или неположительные суммы",
+    "payment_statuses_valid": "есть неизвестные статусы платежей",
+    "payment_count_consistency": "число попыток не сходится со статусами",
+    "payment_time_coverage": "платежи покрывают не весь ожидаемый день",
+    "subscriptions_cached": "нет агрегата подписок",
+    "subscription_intervals": "отмена подписки раньше её начала",
+    "subscription_flow": "остатки подписок не сходятся с новыми и отменами",
+    "subscription_continuity": "остатки подписок не сходятся между днями",
+    "subscription_source_plausibility": "пустая база подписок при наличии платежей",
+    "subscription_event_coverage": (
+        "нет новых подписок и отмен при отсутствии транзакций/сессий; "
+        "остаток может быть устаревшим"
+    ),
+}
+
+
+def availability_notes(payload: dict) -> list[dict]:
+    """Explain only missing published values, never blame nonblocking warnings."""
+    notes = []
+    cutoff = date.fromisoformat(payload["report_date"])
+    for name, label, offset, length in (
+        ("day", "День", 1, 1),
+        ("week", "7 дней", 7, 7),
+        ("previous_week", "Предыдущие 7 дней", 14, 7),
+    ):
+        period = payload["periods"][name]
+        start = (cutoff - timedelta(days=offset)).isoformat()
+        end = (cutoff - timedelta(days=offset - length)).isoformat()
+        for scope, scope_label, metrics in (
+            ("payments", "Платежи", list(METRIC_LABELS)[:5]),
+            ("subscriptions", "Подписки", list(METRIC_LABELS)[5:]),
+        ):
+            missing = [
+                METRIC_LABELS[metric]
+                for metric in metrics
+                if period["metrics"][metric] is None
+            ]
+            if not missing:
+                continue
+            blocked = [
+                item
+                for item in payload.get("quality", [])
+                if item.get("blocks_metrics")
+                and item.get("metric_scope", "payments") in {scope, "all"}
+                and start <= item["day"] < end
+            ]
+            dates = sorted({item["day"] for item in blocked})
+            reasons = list(
+                dict.fromkeys(
+                    QUALITY_LABELS.get(item["code"], item["detail"]) for item in blocked
+                )
+            )
+            quality = (
+                period
+                if scope == "payments"
+                else period.get("subscription_quality", {})
+            )
+            usable = quality.get("usable_days")
+            coverage = (
+                f"Пригодных дней: {usable}/{length}. " if usable is not None else ""
+            )
+            if reasons:
+                reason = coverage + "; ".join(reasons) + "."
+            elif scope == "payments" and quality.get("reliable") is True:
+                reason = (
+                    "Нет знаменателя для среднего платежа или доли: "
+                    "успешных оплат либо попыток оплаты — 0."
+                )
+            else:
+                reason = (
+                    coverage + "Период неполон или качество данных не подтверждено."
+                )
+            notes.append(
+                {
+                    "Период": label,
+                    "Область": scope_label,
+                    "Показатели N/A": ", ".join(missing),
+                    "Даты событий": ", ".join(dates),
+                    "Причина": reason,
+                }
+            )
+        if payload.get("fx") and period.get("fx", {}).get("amount") is None:
+            conversion = period.get("fx", {})
+            missing_rates = conversion.get("missing_days", [])
+            if period["metrics"]["revenue_kopecks"] is None:
+                reason = "Недоступна достоверная рублёвая выручка для конвертации."
+            elif missing_rates:
+                reason = "Нет исторических курсов ЦБ для всех дней периода."
+            else:
+                reason = conversion.get("reason") or "Эквивалент FX недоступен."
+            notes.append(
+                {
+                    "Период": label,
+                    "Область": "FX",
+                    "Показатели N/A": f"Эквивалент {payload['fx']['currency']}",
+                    "Даты событий": ", ".join(missing_rates),
+                    "Причина": reason,
+                }
+            )
+    return notes

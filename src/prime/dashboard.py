@@ -12,6 +12,7 @@ from prime.config import ConfigurationError, load_settings
 from prime.dashboard_data import (
     DashboardError,
     anomaly_rows,
+    availability_notes,
     load_dashboard,
     metric_rows,
     quality_rows,
@@ -67,10 +68,33 @@ def main():
         f"Режим данных: {payload['data_mode']} · статус расчёта: {payload['status']}. "
         "Успешный расчёт не означает отсутствие бизнес-инцидентов."
     )
-    if payload["status"] == "degraded":
-        st.warning(
-            "Расчёт с ограничениями. Смотрите качество источников и доступность FX."
-        )
+    notes = availability_notes(payload)
+    if notes:
+        st.subheader("Почему есть N/A")
+        for scope in ("sources", "fx"):
+            selected = [
+                note for note in notes if (note["Область"] == "FX") == (scope == "fx")
+            ]
+            if selected:
+                text = "\n\n".join(
+                    f"- {note['Период']} · {note['Область']}: {note['Причина']}"
+                    + (
+                        f" Даты событий: {note['Даты событий']}."
+                        if note["Даты событий"]
+                        else ""
+                    )
+                    for note in selected
+                )
+                if scope == "fx":
+                    st.info(
+                        text + "\n\nОтсутствие FX не блокирует рублёвые показатели."
+                    )
+                else:
+                    st.warning(text)
+        with st.expander("Какие показатели недоступны"):
+            st.dataframe(pd.DataFrame(notes), hide_index=True, width="stretch")
+    elif payload["status"] == "degraded":
+        st.warning("В сохранённом расчёте есть замечания. Смотрите вкладку «Качество».")
     st.table(pd.DataFrame(metric_rows(payload)).set_index("Показатель"))
     st.caption(
         "N/A — нет достоверного значения, не ноль. Активные подписки — остаток "

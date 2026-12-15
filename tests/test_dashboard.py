@@ -8,6 +8,7 @@ from streamlit.testing.v1 import AppTest
 from prime.dashboard_data import (
     DashboardError,
     anomaly_rows,
+    availability_notes,
     load_dashboard,
     metric_rows,
     quality_rows,
@@ -206,3 +207,93 @@ def test_app_handles_real_report_fx_and_waterfall(
     view = app(settings, monkeypatch).run()
     assert not view.exception
     assert any("Эквивалент выручки" in item.value for item in view.subheader)
+
+
+def test_missing_values_explain_only_blocking_checks_inside_period():
+    content = payload(date(2026, 8, 31))
+    for period in content["periods"].values():
+        period["metrics"] = dict(period["metrics"])
+    content["periods"]["day"]["metrics"]["revenue_kopecks"] = None
+    content["periods"]["day"]["usable_days"] = 0
+    content["quality"] = [
+        {
+            "day": day,
+            "code": code,
+            "status": "error",
+            "metric_scope": "payments",
+            "blocks_metrics": blocks,
+            "detail": detail,
+        }
+        for day, code, blocks, detail in (
+            ("2026-08-30", "related_sources_present", True, "missing streams"),
+            ("2026-08-29", "payments_present", True, "older missing payments"),
+            ("2026-08-30", "payment_volume", False, "volume warning"),
+        )
+    ]
+    notes = availability_notes(content)
+    assert len(notes) == 1
+    assert notes[0]["Даты событий"] == "2026-08-30"
+    assert "нет транзакций или сессий" in notes[0]["Причина"]
+    assert "0/1" in notes[0]["Причина"]
+    assert "нулевая выручка" not in notes[0]["Причина"]
+    assert "volume warning" not in notes[0]["Причина"]
+
+
+def test_fx_unavailable_does_not_claim_ruble_metrics_are_blocked():
+    content = payload()
+    content["fx"] = {"currency": "CNY"}
+    for period in content["periods"].values():
+        period["fx"] = {
+            "amount": None,
+            "missing_days": ["2026-06-09"],
+            "reason": "missing rate",
+        }
+    notes = availability_notes(content)
+    assert len(notes) == 3
+    assert all(note["Область"] == "FX" for note in notes)
+    assert all("курсов ЦБ" in note["Причина"] for note in notes)
+
+
+def test_zero_successful_payments_explains_undefined_average():
+    content = payload()
+    for period in content["periods"].values():
+        period["metrics"] = dict(period["metrics"])
+    day = content["periods"]["day"]
+    day["reliable"] = True
+    day["metrics"]["successful_payments"] = 0
+    day["metrics"]["average_payment_rub"] = None
+    notes = availability_notes(content)
+    assert len(notes) == 1
+    assert "знаменателя" in notes[0]["Причина"]
+
+
+def test_confirmed_zeros_without_missing_values_need_no_warning():
+    content = payload()
+    for period in content["periods"].values():
+        period["metrics"] = dict.fromkeys(METRIC_LABELS, 0)
+    assert availability_notes(content) == []
+
+
+def test_ui_displays_specific_reason_above_table(settings, monkeypatch):
+    content = payload(date(2026, 8, 31))
+    content["status"] = "degraded"
+    for period in content["periods"].values():
+        period["metrics"] = dict(period["metrics"])
+    content["periods"]["day"]["metrics"]["revenue_kopecks"] = None
+    content["quality"] = [
+        {
+            "day": "2026-08-30",
+            "code": "related_sources_present",
+            "status": "error",
+            "metric_scope": "payments",
+            "blocks_metrics": True,
+            "detail": "missing streams",
+        }
+    ]
+    store = save(settings, content)
+    before = store.summary()
+    view = app(settings, monkeypatch).run()
+    assert not view.exception
+    assert any("Почему есть N/A" in item.value for item in view.subheader)
+    assert any("нет транзакций или сессий" in item.value for item in view.warning)
+    assert store.summary() == before
