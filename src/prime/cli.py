@@ -14,11 +14,15 @@ from prime.periods import report_periods
 from prime.pipeline import CacheMiss, generate_report
 from prime.reports import export_report
 from prime.storage import Store
+from prime.telegram import deliver_report
 
 logger = logging.getLogger(__name__)
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Windows pipes may default to cp1251, which cannot encode ₽ and other labels.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(
         prog="prime",
         description="Historical PRIME monitoring",
@@ -80,6 +84,14 @@ def main(argv: list[str] | None = None) -> int:
     audit = commands.add_parser("audit-alerts", help="Evaluate rules on cached history")
     audit.add_argument("--start", type=date.fromisoformat, required=True)
     audit.add_argument("--end", type=date.fromisoformat, required=True)
+    telegram = commands.add_parser(
+        "telegram", help="Preview or explicitly deliver a saved report"
+    )
+    telegram.add_argument("--date", type=date.fromisoformat, required=True)
+    telegram.add_argument(
+        "--send", action="store_true", help="Actually send to Telegram"
+    )
+    telegram.add_argument("--namespace", choices=("test", "production"), default="test")
     args = parser.parse_args(argv)
 
     try:
@@ -104,6 +116,15 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(markdown)
             sys.stderr.write(f"Saved report: {path}\n")
             return 0
+        elif args.command == "telegram":
+            result = deliver_report(
+                settings, args.date, send=args.send, namespace=args.namespace
+            )
+            sys.stdout.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+            return int(
+                not result["dry_run"]
+                and any(item["status"] != "sent" for item in result["messages"])
+            )
         elif args.command == "periods":
             result = report_periods(
                 args.date,

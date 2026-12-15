@@ -73,6 +73,17 @@ class Store:
                     day TEXT PRIMARY KEY,
                     payload_json TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS telegram_deliveries (
+                    delivery_key TEXT PRIMARY KEY,
+                    status TEXT NOT NULL CHECK (
+                        status IN ('sending', 'sent', 'failed', 'unknown')
+                    ),
+                    content_hash TEXT NOT NULL,
+                    message_id INTEGER,
+                    error_type TEXT,
+                    retry_at TEXT,
+                    updated_at TEXT NOT NULL
+                );
             """)
             with connection:
                 connection.execute(

@@ -9,7 +9,7 @@ import pytest
 from prime.pipeline import generate_report
 
 
-def invoke(project_dir, *arguments):
+def invoke(project_dir, *arguments, encoding="utf-8"):
     environment = {
         name: value
         for name, value in os.environ.items()
@@ -28,7 +28,7 @@ def invoke(project_dir, *arguments):
         capture_output=True,
         text=True,
         encoding="utf-8",
-        env={**environment, "PYTHONIOENCODING": "utf-8"},
+        env={**environment, "PYTHONIOENCODING": encoding},
         check=False,
     )
 

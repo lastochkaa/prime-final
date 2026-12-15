@@ -201,7 +201,7 @@ def render_report(payload: dict, chart_name: str | None = None) -> str:
             "Support counts are shown as independent evidence, "
             "not a requirement for positive payment revenue.",
             "FX is an analytical revenue equivalent, not a causal revenue factor. "
-            "Telegram delivery is not implemented yet.",
+            "Telegram delivery is a separate explicit command.",
             "",
         ]
     )
