@@ -2,6 +2,7 @@
 
 import logging
 from datetime import UTC, date, datetime, time, timedelta
+from pathlib import Path
 
 from prime.anomalies import (
     INCIDENT_LOOKBACK,
@@ -12,11 +13,12 @@ from prime.anomalies import (
 from prime.config import Settings
 from prime.factors import revenue_factors
 from prime.fx import attach_fx
+from prime.locking import calculation_lock
 from prime.metrics import payment_metrics, subscription_metrics
 from prime.models import SOURCES, Observation, SubscriptionDay
 from prime.periods import DateWindow, report_periods
 from prime.quality import check_day, check_subscription_day
-from prime.reports import render_report
+from prime.reports import export_report, render_report
 from prime.sources.postgres import PostgresSource
 from prime.storage import Store
 
@@ -65,6 +67,33 @@ def generate_report(
     source=None,
     fx_fetcher=None,
 ) -> dict:
+    with calculation_lock(settings.db_path):
+        store = Store(settings.db_path)
+        store.initialize(settings.replay_start)
+        store.recover_interrupted_runs()
+        return _generate_report(
+            settings,
+            report_date,
+            offline=offline,
+            refresh=refresh,
+            source=source,
+            fx_fetcher=fx_fetcher,
+        )
+
+
+def _generate_report(
+    settings: Settings,
+    report_date: date,
+    *,
+    offline: bool = False,
+    refresh: bool = False,
+    source=None,
+    fx_fetcher=None,
+    mode: str = "report",
+    delivery_namespace: str | None = None,
+    export_path: Path | None = None,
+) -> dict:
+    """Internal calculation; caller must own calculation_lock."""
     if offline and refresh:
         raise ValueError("Offline and refresh cannot be combined")
     periods = report_periods(report_date, settings.history_start, settings.history_end)
@@ -72,7 +101,10 @@ def generate_report(
     context_start = max(settings.history_start, report_date - timedelta(days=42))
     store = Store(settings.db_path)
     store.initialize(settings.replay_start)
-    run_id = store.start_run(report_date, "report")
+    pending = store.pending_replay_delivery()
+    if pending and pending["report_date"] == report_date.isoformat():
+        raise ValueError("Finish pending replay delivery before replacing its snapshot")
+    run_id = store.start_run(report_date, mode)
     logger.info(
         "Report started run_id=%s report_date=%s offline=%s refresh=%s",
         run_id,
@@ -218,12 +250,15 @@ def generate_report(
         }
         # Render before committing, so a rendering exception cannot mark success.
         payload["markdown"] = render_report(payload)
+        if export_path is not None:
+            export_report(payload, export_path)
         store.complete_run(
             run_id,
             payload,
             degraded=degraded,
             observations=fetched,
             subscriptions=fetched_subscriptions,
+            delivery_namespace=delivery_namespace,
         )
         for rule, alert in alerts.items():
             if alert["state"] in {"opened", "ongoing", "resolved"}:

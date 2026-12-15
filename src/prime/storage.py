@@ -84,6 +84,11 @@ class Store:
                     retry_at TEXT,
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS replay_outbox (
+                    report_date TEXT PRIMARY KEY,
+                    namespace TEXT NOT NULL CHECK (namespace IN ('test', 'production')),
+                    delivered_at TEXT
+                );
             """)
             with connection:
                 connection.execute(
@@ -116,6 +121,7 @@ class Store:
         degraded: bool = False,
         observations: list[Observation] | None = None,
         subscriptions: list[SubscriptionDay] | None = None,
+        delivery_namespace: str | None = None,
     ) -> None:
         """Atomically replace a day's snapshot and advance only replay runs."""
         encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False)
@@ -129,9 +135,22 @@ class Store:
             ).fetchone()
             if run is None or run["status"] != "running":
                 raise StorageError("Only an existing running run can be completed")
+            if delivery_namespace is not None and (
+                run["mode"] != "replay"
+                or delivery_namespace not in {"test", "production"}
+            ):
+                raise StorageError(
+                    "Delivery intent requires a replay and valid namespace"
+                )
 
             report_day = date.fromisoformat(run["report_date"])
             if run["mode"] == "replay":
+                if delivery_namespace is not None:
+                    connection.execute(
+                        "INSERT INTO replay_outbox (report_date, namespace) "
+                        "VALUES (?, ?)",
+                        (report_day.isoformat(), delivery_namespace),
+                    )
                 state = connection.execute(
                     "SELECT next_report_date FROM replay_state WHERE singleton = 1"
                 ).fetchone()
@@ -207,6 +226,33 @@ class Store:
             if cursor.rowcount != 1:
                 raise StorageError("Only an existing running run can fail")
 
+    def recover_interrupted_runs(self) -> None:
+        """Call only while owning the OS calculation lock."""
+        with self.connect() as connection, connection:
+            connection.execute(
+                """
+                UPDATE runs SET status = 'failed', finished_at = ?,
+                    error_type = 'InterruptedRun'
+                WHERE status = 'running'
+                """,
+                (utc_now(),),
+            )
+
+    def pending_replay_delivery(self) -> dict | None:
+        with self.connect() as connection:
+            row = connection.execute(
+                "SELECT report_date, namespace FROM replay_outbox "
+                "WHERE delivered_at IS NULL ORDER BY report_date LIMIT 1"
+            ).fetchone()
+        return dict(row) if row else None
+
+    def complete_replay_delivery(self, report_date: date) -> None:
+        with self.connect() as connection, connection:
+            connection.execute(
+                "UPDATE replay_outbox SET delivered_at = ? WHERE report_date = ?",
+                (utc_now(), report_date.isoformat()),
+            )
+
     def next_report_date(self) -> date:
         with self.connect() as connection:
             row = connection.execute(
@@ -260,6 +306,7 @@ class Store:
             ).fetchone()[0]
         return {
             "next_report_date": self.next_report_date().isoformat(),
+            "pending_replay_delivery": self.pending_replay_delivery(),
             "processed_days": processed,
             "runs_by_status": counts,
         }

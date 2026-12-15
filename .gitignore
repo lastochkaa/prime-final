@@ -18,6 +18,7 @@ reports/generated/
 *.sqlite3-wal
 *.sqlite3-shm
 *.db
+*.run.lock
 
 # Python
 .venv/

@@ -9,10 +9,12 @@ from pathlib import Path
 
 from prime.config import ConfigurationError, load_settings
 from prime.history import audit_alerts, prepare_history
+from prime.locking import ConcurrentRun
 from prime.logging_setup import configure_logging
 from prime.periods import report_periods
 from prime.pipeline import CacheMiss, generate_report
 from prime.reports import export_report
+from prime.runner import backfill, replay
 from prime.storage import Store
 from prime.telegram import deliver_report
 
@@ -92,6 +94,22 @@ def main(argv: list[str] | None = None) -> int:
         "--send", action="store_true", help="Actually send to Telegram"
     )
     telegram.add_argument("--namespace", choices=("test", "production"), default="test")
+    replay_parser = commands.add_parser(
+        "replay", help="Process the next historical day"
+    )
+    replay_parser.add_argument("--offline", action="store_true")
+    replay_parser.add_argument("--send", action="store_true")
+    replay_parser.add_argument(
+        "--namespace", choices=("test", "production"), default="test"
+    )
+    backfill_parser = commands.add_parser(
+        "backfill", help="Recalculate report dates inclusively; never send Telegram"
+    )
+    backfill_parser.add_argument("--start", type=date.fromisoformat, required=True)
+    backfill_parser.add_argument("--end", type=date.fromisoformat, required=True)
+    backfill_mode = backfill_parser.add_mutually_exclusive_group()
+    backfill_mode.add_argument("--offline", action="store_true")
+    backfill_mode.add_argument("--refresh", action="store_true")
     args = parser.parse_args(argv)
 
     try:
@@ -125,6 +143,20 @@ def main(argv: list[str] | None = None) -> int:
                 not result["dry_run"]
                 and any(item["status"] != "sent" for item in result["messages"])
             )
+        elif args.command == "replay":
+            result = replay(
+                settings, offline=args.offline, send=args.send, namespace=args.namespace
+            )
+            sys.stdout.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+            return int(result["status"] == "delivery_pending")
+        elif args.command == "backfill":
+            result = backfill(
+                settings,
+                args.start,
+                args.end,
+                offline=args.offline,
+                refresh=args.refresh,
+            )
         elif args.command == "periods":
             result = report_periods(
                 args.date,
@@ -157,6 +189,7 @@ def main(argv: list[str] | None = None) -> int:
             if not settings.db_path.exists():
                 result = {"storage_initialized": False, "hint": "Run prime check first"}
             else:
+                store.initialize(settings.replay_start)
                 result = {"storage_initialized": True, **store.summary()}
                 next_day = store.next_report_date()
                 result["history_complete"] = (
@@ -169,6 +202,9 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigurationError as exc:
         sys.stderr.write(f"Configuration error: {exc}\n")
         return 2
+    except ConcurrentRun:
+        sys.stderr.write("Another calculation is running; nothing was processed.\n")
+        return 1
     except CacheMiss as exc:
         sys.stderr.write(
             "Offline cache is incomplete. "
