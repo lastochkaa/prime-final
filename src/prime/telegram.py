@@ -3,6 +3,7 @@
 import hashlib
 import io
 import logging
+import re
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -12,6 +13,7 @@ import requests
 
 from prime.config import ConfigurationError, Settings
 from prime.factors import write_waterfall
+from prime.locking import ConcurrentRun, calculation_lock
 from prime.reports import LABELS, display_metric
 from prime.storage import Store, utc_now
 
@@ -218,6 +220,41 @@ def deliver_report(
     namespace: str = "test",
     client=None,
 ) -> dict:
+    if not send:
+        return _deliver_report(settings, report_date, namespace=namespace)
+    try:
+        with calculation_lock(delivery_lock_path(settings)):
+            return _deliver_report(
+                settings, report_date, send=True, namespace=namespace, client=client
+            )
+    except ConcurrentRun:
+        return {
+            "dry_run": False,
+            "namespace": namespace,
+            "messages": [{"key": "delivery", "status": "sending", "skipped": True}],
+            "busy": True,
+        }
+
+
+def delivery_lock_path(settings: Settings) -> Path:
+    """Separate from the calculation lock so replay can call delivery."""
+    return settings.db_path.with_name(settings.db_path.name + ".telegram")
+
+
+def destination_key(settings: Settings) -> str:
+    return hashlib.sha256(
+        f"{settings.telegram_token}\0{settings.telegram_chat_id}".encode()
+    ).hexdigest()
+
+
+def _deliver_report(
+    settings: Settings,
+    report_date: date,
+    *,
+    send: bool = False,
+    namespace: str = "test",
+    client=None,
+) -> dict:
     """Deliver an existing snapshot, without recalculation or replay advancement."""
     if namespace not in {"test", "production"}:
         raise ValueError("Unsupported delivery namespace")
@@ -237,9 +274,7 @@ def deliver_report(
         settings.telegram_token, settings.telegram_chat_id
     )
     # A token/recipient change must not reuse another destination's delivery state.
-    destination = hashlib.sha256(
-        f"{settings.telegram_token}\0{settings.telegram_chat_id}".encode()
-    ).hexdigest()
+    destination = destination_key(settings)
     results = []
     for item in plan:
         key = f"{namespace}:{destination}:{item['key']}"
@@ -312,3 +347,110 @@ def deliver_report(
         if result["status"] != "sent":
             break
     return {"dry_run": False, "namespace": namespace, "messages": results}
+
+
+class DeliveryResolutionError(ValueError):
+    """Safe, actionable manual resolution error."""
+
+
+def resolve_delivery(
+    settings: Settings,
+    key: str,
+    *,
+    action: str,
+    namespace: str = "test",
+    apply: bool = False,
+    chat_checked: bool = False,
+    message_id: int | None = None,
+) -> dict:
+    """Preview or resolve exactly one ambiguous item; never send an HTTP request."""
+    if namespace not in {"test", "production"} or action not in {"retry", "mark-sent"}:
+        raise DeliveryResolutionError("Unsupported namespace or resolution action")
+    if not re.fullmatch(r"(?:(?:report|chart):|alert:[a-z_]+:)\d{4}-\d{2}-\d{2}", key):
+        raise DeliveryResolutionError("Use the exact message key shown by telegram")
+    try:
+        date.fromisoformat(key.rsplit(":", 1)[1])
+    except ValueError:
+        raise DeliveryResolutionError("Message key contains an invalid date") from None
+    if message_id is not None and (
+        action != "mark-sent" or type(message_id) is not int or message_id <= 0
+    ):
+        raise DeliveryResolutionError(
+            "A positive message ID is only valid for mark-sent"
+        )
+    if apply and not chat_checked:
+        raise DeliveryResolutionError(
+            "Check the Telegram chat first, then explicitly pass --chat-checked"
+        )
+    if not settings.telegram_token or not settings.telegram_chat_id:
+        raise ConfigurationError("Telegram token and chat ID must be configured")
+    if not settings.db_path.is_file():
+        raise DeliveryResolutionError("Delivery storage does not exist")
+    with calculation_lock(delivery_lock_path(settings)):
+        store = Store(settings.db_path)
+        store.initialize(settings.replay_start)
+        full_key = f"{namespace}:{destination_key(settings)}:{key}"
+        with store.connect() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT * FROM telegram_deliveries WHERE delivery_key = ?", (full_key,)
+            ).fetchone()
+            if row is None:
+                raise DeliveryResolutionError(
+                    "Message not found for this namespace and configured bot/chat"
+                )
+            if row["status"] not in {"unknown", "sending"}:
+                raise DeliveryResolutionError(
+                    "Only unknown or abandoned sending deliveries can be resolved"
+                )
+            target = "failed" if action == "retry" else "sent"
+            result = {
+                "dry_run": not apply,
+                "namespace": namespace,
+                "key": key,
+                "action": action,
+                "previous_status": row["status"],
+                "new_status": target,
+                "network_used": False,
+            }
+            if not apply:
+                return result
+            now = utc_now()
+            connection.execute(
+                """
+                INSERT INTO telegram_resolution_events
+                    (delivery_key, action, previous_status, previous_message_id,
+                     previous_error_type, previous_updated_at, resolved_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    full_key,
+                    action,
+                    row["status"],
+                    row["message_id"],
+                    row["error_type"],
+                    row["updated_at"],
+                    now,
+                ),
+            )
+            connection.execute(
+                """
+                UPDATE telegram_deliveries SET status = ?, message_id = ?,
+                    error_type = ?, retry_at = NULL, updated_at = ?
+                WHERE delivery_key = ?
+                """,
+                (
+                    target,
+                    message_id,
+                    "ManualRetryApproved" if action == "retry" else "ManuallyConfirmed",
+                    now,
+                    full_key,
+                ),
+            )
+        logger.info(
+            "Telegram manually resolved namespace=%s item=%s action=%s",
+            namespace,
+            key,
+            action,
+        )
+        return result

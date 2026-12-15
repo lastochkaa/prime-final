@@ -89,6 +89,17 @@ class Store:
                     namespace TEXT NOT NULL CHECK (namespace IN ('test', 'production')),
                     delivered_at TEXT
                 );
+                CREATE TABLE IF NOT EXISTS telegram_resolution_events (
+                    event_id INTEGER PRIMARY KEY,
+                    delivery_key TEXT NOT NULL
+                        REFERENCES telegram_deliveries(delivery_key),
+                    action TEXT NOT NULL CHECK (action IN ('retry', 'mark-sent')),
+                    previous_status TEXT NOT NULL,
+                    previous_message_id INTEGER,
+                    previous_error_type TEXT,
+                    previous_updated_at TEXT NOT NULL,
+                    resolved_at TEXT NOT NULL
+                );
             """)
             with connection:
                 connection.execute(

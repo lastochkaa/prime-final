@@ -16,7 +16,7 @@ from prime.pipeline import CacheMiss, generate_report
 from prime.reports import export_report
 from prime.runner import backfill, replay
 from prime.storage import Store
-from prime.telegram import deliver_report
+from prime.telegram import DeliveryResolutionError, deliver_report, resolve_delivery
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +94,19 @@ def main(argv: list[str] | None = None) -> int:
         "--send", action="store_true", help="Actually send to Telegram"
     )
     telegram.add_argument("--namespace", choices=("test", "production"), default="test")
+    resolve = commands.add_parser(
+        "telegram-resolve", help="Resolve one ambiguous message after checking the chat"
+    )
+    resolve.add_argument(
+        "--key", required=True, help="Exact key, e.g. chart:2026-05-01"
+    )
+    resolve.add_argument("--action", choices=("retry", "mark-sent"), required=True)
+    resolve.add_argument("--namespace", choices=("test", "production"), default="test")
+    resolve.add_argument(
+        "--apply", action="store_true", help="Actually update the ledger"
+    )
+    resolve.add_argument("--chat-checked", action="store_true")
+    resolve.add_argument("--message-id", type=int)
     replay_parser = commands.add_parser(
         "replay", help="Process the next historical day"
     )
@@ -142,6 +155,16 @@ def main(argv: list[str] | None = None) -> int:
             return int(
                 not result["dry_run"]
                 and any(item["status"] != "sent" for item in result["messages"])
+            )
+        elif args.command == "telegram-resolve":
+            result = resolve_delivery(
+                settings,
+                args.key,
+                action=args.action,
+                namespace=args.namespace,
+                apply=args.apply,
+                chat_checked=args.chat_checked,
+                message_id=args.message_id,
             )
         elif args.command == "replay":
             result = replay(
@@ -202,8 +225,11 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigurationError as exc:
         sys.stderr.write(f"Configuration error: {exc}\n")
         return 2
+    except DeliveryResolutionError as exc:
+        sys.stderr.write(f"Delivery resolution error: {exc}\n")
+        return 2
     except ConcurrentRun:
-        sys.stderr.write("Another calculation is running; nothing was processed.\n")
+        sys.stderr.write("Another calculation or delivery is running; try later.\n")
         return 1
     except CacheMiss as exc:
         sys.stderr.write(
