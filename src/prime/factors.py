@@ -4,6 +4,7 @@ import hashlib
 import json
 from datetime import date, timedelta
 from fractions import Fraction
+from io import BytesIO
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -74,7 +75,7 @@ def chart_filename(stem: str, factors: dict) -> str:
     return f"{stem}-factors-{fingerprint}.png"
 
 
-def write_waterfall(factors: dict, path: Path) -> None:
+def waterfall_png(factors: dict) -> bytes:
     """Render changes, not revenue levels; works without a graphical desktop."""
     if not factors["available"]:
         raise ValueError("Cannot plot unavailable factors")
@@ -157,14 +158,24 @@ def write_waterfall(factors: dict, path: Path) -> None:
             y_min - below * units_per_pixel,
             y_max + above * units_per_pixel,
         )
+    buffer = BytesIO()
+    try:
+        figure.savefig(buffer, format="png", dpi=150)
+        return buffer.getvalue()
+    finally:
+        figure.clear()
+
+
+def write_waterfall(factors: dict, path: Path) -> None:
+    """Atomically export the same PNG used by the read-only dashboard."""
+    content = waterfall_png(factors)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:
         with NamedTemporaryFile(dir=path.parent, suffix=".png", delete=False) as handle:
             temporary = Path(handle.name)
-        figure.savefig(temporary, format="png", dpi=150)
+        temporary.write_bytes(content)
         temporary.replace(path)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
-        figure.clear()
