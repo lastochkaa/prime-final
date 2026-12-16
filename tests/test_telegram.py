@@ -53,6 +53,26 @@ def test_transport_errors_are_safe(error, status):
     assert session.post.call_count == 1
 
 
+@pytest.mark.parametrize(
+    ("error", "kind"),
+    [
+        (requests.ReadTimeout("secret"), "ReadTimeout"),
+        (requests.ConnectionError("secret"), "ConnectionError"),
+        (requests.exceptions.SSLError("secret"), "SSLError"),
+        (requests.exceptions.ProxyError("secret"), "ProxyError"),
+        (requests.Timeout("secret"), "Timeout"),
+        (requests.RequestException("secret"), "RequestException"),
+    ],
+)
+def test_network_failure_type_is_specific_but_message_is_not_exposed(
+    error, kind, caplog
+):
+    client, _ = transport(error=error)
+    assert client.send("hello") == {"status": "unknown", "error_type": kind}
+    assert "secret" not in caplog.text
+    assert kind in caplog.text
+
+
 @pytest.mark.parametrize("status", [400, 401, 403, 404])
 def test_definitive_rejection(status):
     client, _ = transport(status, {"ok": False, "description": "secret"})

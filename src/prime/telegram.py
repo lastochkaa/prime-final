@@ -112,8 +112,26 @@ class TelegramClient:
             )
         except requests.ConnectTimeout:
             return {"status": "failed", "error_type": "ConnectTimeout"}
-        except requests.RequestException:
-            return {"status": "unknown", "error_type": "NetworkError"}
+        except requests.RequestException as exc:
+            # Keep diagnostics useful without exposing token-bearing exception text.
+            error_type = next(
+                (
+                    label
+                    for kind, label in (
+                        (requests.exceptions.ProxyError, "ProxyError"),
+                        (requests.exceptions.SSLError, "SSLError"),
+                        (requests.ReadTimeout, "ReadTimeout"),
+                        (requests.ConnectionError, "ConnectionError"),
+                        (requests.Timeout, "Timeout"),
+                    )
+                    if isinstance(exc, kind)
+                ),
+                "RequestException",
+            )
+            logger.warning(
+                "Telegram network failure method=%s error_type=%s", method, error_type
+            )
+            return {"status": "unknown", "error_type": error_type}
         try:
             body = response.json()
         except ValueError:
