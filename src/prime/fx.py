@@ -4,13 +4,14 @@ import json
 import logging
 import re
 from collections.abc import Callable, Iterable
+from copy import deepcopy
 from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 
 from prime.periods import DateWindow
 from prime.sources.cbr import ExchangeRate, RateUnavailable, fetch_rate
-from prime.storage import Store
+from prime.storage import Store, utc_now
 
 logger = logging.getLogger(__name__)
 
@@ -314,3 +315,50 @@ def attach_fx(
         "errors": {day.isoformat(): reason for day, reason in sorted(errors.items())},
         "rounding": "Daily HALF_UP to 2 decimals, then sum",
     }
+
+
+def enrich_snapshot_fx(payload: dict, store: Store, *, fetcher=None) -> dict:
+    """Enrich historical FX, preserving RUB, incidents and calculation history."""
+    from prime.reports import render_report
+
+    if payload.get("fx", {}).get("status") not in {"partial", "unavailable"}:
+        return payload
+    enriched = deepcopy(payload)
+    report_date = date.fromisoformat(payload["report_date"])
+    start = min(
+        date.fromisoformat(period["start_inclusive"][:10])
+        for period in payload["periods"].values()
+    )
+    observations = store.observations(start, report_date)
+    enriched["fx"] = attach_fx(
+        enriched["periods"],
+        observations,
+        currency=payload["fx"]["currency"],
+        db_path=store.path,
+        fetcher=fetcher,
+    )
+    degraded = (
+        any(item["status"] != "ok" for item in enriched["quality"])
+        or any(
+            not period["reliable"] or not period["subscription_quality"]["reliable"]
+            for period in enriched["periods"].values()
+        )
+        or enriched["fx"]["status"] in {"partial", "unavailable"}
+        or any(
+            period["reliable"] and not period["fx"]["complete"]
+            for period in enriched["periods"].values()
+        )
+    )
+    enriched["status"] = "degraded" if degraded else "succeeded"
+    enriched["fx_updated_at"] = utc_now()
+    enriched["markdown"] = render_report(enriched)
+    if store.save_fx_enrichment(report_date, payload, enriched):
+        return enriched
+    # Do not overwrite a concurrent recalculation with enrichment of its predecessor.
+    current = store.snapshot(report_date)
+    if current is None:
+        raise ValueError("Saved report disappeared during FX enrichment")
+    logger.info(
+        "FX enrichment superseded by a concurrent report report_date=%s", report_date
+    )
+    return current

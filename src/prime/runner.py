@@ -86,9 +86,16 @@ def replay(
         }
         if send:
             delivery = deliver_report(
-                settings, day, send=True, namespace=namespace, client=client
+                settings,
+                day,
+                send=True,
+                namespace=namespace,
+                client=client,
+                fx_fetcher=fx_fetcher,
+                update_fx=resumed,
             )
             result["delivery"] = delivery
+            result["processing_status"] = store.snapshot(day)["status"]
             if all(item["status"] == "sent" for item in delivery["messages"]):
                 store.complete_replay_delivery(day)
             else:

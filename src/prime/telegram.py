@@ -13,6 +13,7 @@ import requests
 
 from prime.config import ConfigurationError, Settings
 from prime.factors import write_waterfall
+from prime.fx import enrich_snapshot_fx
 from prime.locking import ConcurrentRun, calculation_lock
 from prime.reports import LABELS, display_metric
 from prime.storage import Store, utc_now
@@ -199,6 +200,13 @@ def delivery_plan(payload: dict, namespace: str) -> list[dict]:
                 str(value) if value is not None else "N/A" for value in amounts
             )
         )
+        external = payload["fx"]
+        if external["status"] in {"partial", "unavailable"}:
+            lines.append(
+                f"Курсы ЦБ: {external['available_days']}/"
+                f"{len(external['required_days'])} "
+                "дней. Часть исторических курсов недоступна; RUB-показатели независимы."
+            )
     lines.extend(["", "Мониторинг дня:", *alert_lines(payload.get("alerts", {}))])
     lines.append("FX — аналитический эквивалент, не фактор выручки.")
     text = "\n".join(lines)
@@ -237,13 +245,21 @@ def deliver_report(
     send: bool = False,
     namespace: str = "test",
     client=None,
+    update_fx: bool = True,
+    fx_fetcher=None,
 ) -> dict:
     if not send:
         return _deliver_report(settings, report_date, namespace=namespace)
     try:
         with calculation_lock(delivery_lock_path(settings)):
             return _deliver_report(
-                settings, report_date, send=True, namespace=namespace, client=client
+                settings,
+                report_date,
+                send=True,
+                namespace=namespace,
+                client=client,
+                update_fx=update_fx,
+                fx_fetcher=fx_fetcher,
             )
     except ConcurrentRun:
         return {
@@ -272,8 +288,10 @@ def _deliver_report(
     send: bool = False,
     namespace: str = "test",
     client=None,
+    update_fx: bool = True,
+    fx_fetcher=None,
 ) -> dict:
-    """Deliver an existing snapshot, without recalculation or replay advancement."""
+    """Deliver a saved report with optional FX enrichment, never PostgreSQL reads."""
     if namespace not in {"test", "production"}:
         raise ValueError("Unsupported delivery namespace")
     store = Store(settings.db_path)
@@ -293,6 +311,19 @@ def _deliver_report(
     )
     # A token/recipient change must not reuse another destination's delivery state.
     destination = destination_key(settings)
+    if update_fx:
+        with store.connect() as connection:
+            summary = connection.execute(
+                "SELECT status, retry_at FROM telegram_deliveries "
+                "WHERE delivery_key = ?",
+                (f"{namespace}:{destination}:report:{report_date}",),
+            ).fetchone()
+        if summary is None or (
+            summary["status"] == "failed"
+            and (not summary["retry_at"] or summary["retry_at"] <= utc_now())
+        ):
+            payload = enrich_snapshot_fx(payload, store, fetcher=fx_fetcher)
+            plan = delivery_plan(payload, namespace)
     results = []
     for item in plan:
         key = f"{namespace}:{destination}:{item['key']}"

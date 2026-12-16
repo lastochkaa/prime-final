@@ -281,6 +281,29 @@ class Store:
             ).fetchone()
         return json.loads(row["payload_json"]) if row else None
 
+    def save_fx_enrichment(
+        self, report_date: date, expected: dict, enriched: dict
+    ) -> bool:
+        """Save FX enrichment only if the original snapshot is still current."""
+        encoded = json.dumps(enriched, ensure_ascii=False, allow_nan=False)
+        with self.connect() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT payload_json FROM report_snapshots WHERE report_date = ?",
+                (report_date.isoformat(),),
+            ).fetchone()
+            if row is None or json.loads(row["payload_json"]) != expected:
+                return False
+            connection.execute(
+                "UPDATE report_snapshots SET payload_json = ? WHERE report_date = ?",
+                (encoded, report_date.isoformat()),
+            )
+            connection.execute(
+                "UPDATE processed_days SET status = ? WHERE report_date = ?",
+                (enriched["status"], report_date.isoformat()),
+            )
+        return True
+
     def observations(self, start: date, end: date) -> dict:
         with self.connect() as connection:
             rows = connection.execute(

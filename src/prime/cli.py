@@ -94,6 +94,11 @@ def main(argv: list[str] | None = None) -> int:
         "--send", action="store_true", help="Actually send to Telegram"
     )
     telegram.add_argument("--namespace", choices=("test", "production"), default="test")
+    telegram.add_argument(
+        "--skip-fx-update",
+        action="store_true",
+        help="Send the saved FX values without contacting CBR",
+    )
     resolve = commands.add_parser(
         "telegram-resolve", help="Resolve one ambiguous message after checking the chat"
     )
@@ -149,7 +154,11 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         elif args.command == "telegram":
             result = deliver_report(
-                settings, args.date, send=args.send, namespace=args.namespace
+                settings,
+                args.date,
+                send=args.send,
+                namespace=args.namespace,
+                update_fx=not args.skip_fx_update,
             )
             sys.stdout.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
             return int(
