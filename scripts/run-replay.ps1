@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$ProjectDir = (Split-Path -Parent $PSScriptRoot),
+    [string]$ProjectDir,
     [string]$UvPath,
     [switch]$Send,
     [ValidateSet("test", "production")]
@@ -14,6 +14,9 @@ $exitCode = 1
 try {
     if ($Send -and $Offline) {
         throw [System.ArgumentException]::new("Offline and Send cannot be combined")
+    }
+    if (-not $ProjectDir) {
+        $ProjectDir = Split-Path -Parent $PSScriptRoot
     }
     $root = (Resolve-Path -LiteralPath $ProjectDir).ProviderPath
     if (-not (Test-Path -LiteralPath (Join-Path $root "pyproject.toml") -PathType Leaf)) {
