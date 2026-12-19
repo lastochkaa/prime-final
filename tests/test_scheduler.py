@@ -55,6 +55,15 @@ def test_preview_neither_executes_nor_creates_logs(fake_project):
     assert not (root / "logs").exists()
 
 
+def test_preview_defaults_to_script_project_even_from_other_directory(
+    fake_project, tmp_path
+):
+    _, uv = fake_project
+    result = invoke("run-replay.ps1", "-UvPath", uv, "-Preview", cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert Path(json.loads(result.stdout)["project_dir"]) == SCRIPTS.parent
+
+
 def test_send_is_explicit_and_namespace_is_preserved(fake_project):
     root, uv = fake_project
     result = invoke(
